@@ -2,6 +2,8 @@
 
 Every function draws its own data from the cell, so a run is fully reproducible from its cell.
 """
+import json
+
 import numpy as np
 from sklearn.ensemble import AdaBoostClassifier, HistGradientBoostingClassifier, RandomForestClassifier
 from sklearn.tree import DecisionTreeClassifier
@@ -34,7 +36,7 @@ def run_boost(cell):
 
 def run_other(cell):
     """Final accuracy of a single tree, random forest, AdaBoost, LightGBM or XGBoost."""
-    xa, ya, xb, yb, _ = parity_data(cell["d"], cell["k"], cell["n"], cell["seed"])
+    xa, ya, xb, yb, _ = parity_data(cell["d"], cell["k"], cell["n"], cell["seed"], cell.get("flip", 0.0))
     seed = cell["seed"]
     if cell["model"] == "tree":
         model = DecisionTreeClassifier(random_state=seed)
@@ -74,12 +76,16 @@ def run_lib(cell):
     )
 
 
-def run_reweight(cell):
-    """Reweighted forest: a series of random forests, each sampling split inputs by the previous forest's importance."""
+def run_reweight(cell, data=None):
+    """Reweighted forest: a series of random forests, each sampling split inputs by the previous forest's importance.
+
+    data  optional (x_train, y_train, x_test, y_test, hidden bits or None) instead of hidden-XOR data from the cell
+    """
     import xgboost
 
-    d, seed = cell["d"], cell["seed"]
-    xa, ya, xb, yb, rel = parity_data(d, cell["k"], cell["n"], seed, cell.get("flip", 0.0), cell.get("shuffle", False))
+    seed = cell["seed"]
+    xa, ya, xb, yb, rel = data or parity_data(cell["d"], cell["k"], cell["n"], seed, cell.get("flip", 0.0), cell.get("shuffle", False))
+    d = xa.shape[1]
     weights, test, train, share, top = np.ones(d), [], [], [], []
     for it in range(cell.get("iterations", 20)):
         model = xgboost.XGBRFClassifier(
@@ -93,8 +99,9 @@ def run_reweight(cell):
         score = model.get_booster().get_score(importance_type="total_gain")
         weights = np.array([score.get(f"f{i}", 0.0) for i in range(d)]) + 1e-12
         weights = weights / weights.sum()
-        share.append(round(float(weights[rel].sum()), 4))
-        top.append(int(set(np.argsort(weights)[-cell["k"]:].tolist()) == set(rel.tolist())))
+        if rel is not None:
+            share.append(round(float(weights[rel].sum()), 4))
+            top.append(int(set(np.argsort(weights)[-len(rel):].tolist()) == set(rel.tolist())))
         if len(test) >= 2 and min(test[-2:]) > 0.99:
             break
     return dict(
@@ -114,11 +121,12 @@ def run_mlp(cell):
     xa, xb = torch.tensor(2 * xa - 1), torch.tensor(2 * xb - 1)
     ya, yb = torch.tensor(2.0 * ya - 1), torch.tensor(2.0 * yb - 1)
     net = nn.Sequential(nn.Linear(cell["d"], 512), nn.ReLU(), nn.Linear(512, 1))
+    wd = cell.get("wd", 0.01)
     if cell["optim"] == "sgd":
-        opt = torch.optim.SGD(net.parameters(), lr=0.1, weight_decay=0.01)
+        opt = torch.optim.SGD(net.parameters(), lr=0.1, weight_decay=wd)
         loss_fn = lambda out, y: (1 - out * y).clamp(min=0).mean()
     else:
-        opt = torch.optim.AdamW(net.parameters(), lr=1e-3, weight_decay=0.01)
+        opt = torch.optim.AdamW(net.parameters(), lr=1e-3, weight_decay=wd)
         loss_fn = lambda out, y: nn.functional.soft_margin_loss(out, y)
     test, train = [], []
     for step in range(1, cell["steps"] + 1):
@@ -243,3 +251,175 @@ def run_until(cell):
         final=test[-1], final_train=train[-1], jump=first_above(test, 0.9), fit_round=first_above(train, 0.989),
         rounds_run=rounds, test=[round(a, 3) for a in test[24::25]], train=[round(a, 3) for a in train[24::25]],
     )
+
+
+def _split(x, y, seed, fraction):
+    """Hold out a fixed fraction of the training set, chosen by the seed."""
+    order = np.random.default_rng([seed, 7]).permutation(len(x))
+    cut = int(len(x) * fraction)
+    return x[order[cut:]], y[order[cut:]], x[order[:cut]], y[order[:cut]]
+
+
+def run_early(cell):
+    """Early stopping on a 10% validation split, against the same model trained for all rounds on the same 90%."""
+    xa, ya, xb, yb, _ = parity_data(cell["d"], cell["k"], cell["n"], cell["seed"])
+    xt, yt, xv, yv = _split(xa, ya, cell["seed"], 0.1)
+    seed, rounds, patience = cell["seed"], cell["rounds"], cell["patience"]
+    accuracy = lambda pred: float((pred == yb).mean())
+    if cell["lib"] == "sklearn":
+        early = HistGradientBoostingClassifier(
+            max_iter=rounds, early_stopping=True, n_iter_no_change=patience, scoring="loss", random_state=seed
+        ).fit(xt, yt, X_val=xv, y_val=yv)
+        stopped = int(early.n_iter_)
+        full = HistGradientBoostingClassifier(max_iter=rounds, early_stopping=False, random_state=seed).fit(xt, yt)
+        marks = list(range(1, rounds + 1))
+        curve = [accuracy(p) for p in full.staged_predict(xb)]
+    elif cell["lib"] == "xgboost":
+        import xgboost
+        params = dict(n_estimators=rounds, max_depth=6, learning_rate=0.1, tree_method="hist", n_jobs=1, random_state=seed)
+        early = xgboost.XGBClassifier(**params, early_stopping_rounds=patience).fit(xt, yt, eval_set=[(xv, yv)], verbose=False)
+        stopped = int(early.best_iteration) + 1
+        full = xgboost.XGBClassifier(**params).fit(xt, yt)
+        marks = list(range(10, rounds + 1, 10))
+        curve = [accuracy(full.predict_proba(xb, iteration_range=(0, r))[:, 1] > 0.5) for r in marks]
+    else:
+        import lightgbm
+        params = dict(n_estimators=rounds, num_leaves=31, learning_rate=0.1, verbose=-1, n_jobs=1, random_state=seed)
+        early = lightgbm.LGBMClassifier(**params).fit(
+            xt, yt, eval_set=[(xv, yv)], callbacks=[lightgbm.early_stopping(patience, verbose=False)]
+        )
+        stopped = int(early.best_iteration_)
+        full = lightgbm.LGBMClassifier(**params).fit(xt, yt)
+        marks = list(range(10, rounds + 1, 10))
+        curve = [accuracy(full.predict_proba(xb, num_iteration=r)[:, 1] > 0.5) for r in marks]
+    jump = first_above(curve, 0.9)
+    jump = jump and marks[jump - 1]
+    return dict(
+        final=accuracy(early.predict(xb)), stopped=stopped, full_final=curve[-1], full_jump=jump,
+        stopped_before_jump=bool(jump and stopped < jump),
+    )
+
+
+def run_tune(cell):
+    """Validation accuracy of one boosting configuration, on a 20% split of the (possibly noisy) training set."""
+    xa, ya, xb, yb, _ = parity_data(cell["d"], cell["k"], cell["n"], cell["seed"], cell.get("flip", 0.0))
+    xt, yt, xv, yv = _split(xa, ya, cell["seed"], 0.2)
+    model = HistGradientBoostingClassifier(max_iter=cell["rounds"], early_stopping=False, random_state=cell["seed"], **cell["params"]).fit(xt, yt)
+    return dict(final=float((model.predict(xb) == yb).mean()), val=float((model.predict(xv) == yv).mean()))
+
+
+def run_mixed(cell):
+    """Runs the model family named in cell["family"], for experiments that compare families."""
+    families = dict(boost=run_boost, until=run_until, other=run_other, reweight=run_reweight, mlp=run_mlp, rwboost=run_rwboost)
+    return families[cell["family"]](cell)
+
+
+def _tree_walk(node, path, leaves, gains):
+    """Collect each leaf's input path, and each split's (input, gain), from one tree of an XGBoost JSON dump."""
+    if "leaf" in node:
+        leaves[node["nodeid"]] = path
+        return
+    feature = int(node["split"][1:])
+    gains.append((feature, node["gain"]))
+    for child in node["children"]:
+        _tree_walk(child, path + [feature], leaves, gains)
+
+
+def run_rwboost(cell, data=None):
+    """Reweighted boosting (E4): XGBoost trained in blocks, sampling split inputs by weights learned along the way.
+
+    Before each block of rounds, every split chooses among a random subset of inputs (colsample of them), drawn with
+    probability proportional to the weights. After the block, the weights move toward the inputs' new credit:
+      score None       weights stay uniform (plain XGBoost when colsample is 1, random input subsets otherwise)
+      score "train"    credit = split gain each input earned in the block, on the data it was fitted to
+      score "heldout"  each block is fitted on 80% of the training set; every leaf of the new trees is credited with
+                       how much it lowered the logistic loss on the other 20%, and that credit (if positive) goes
+                       to every input on the leaf's path
+    """
+    import xgboost as xgb
+
+    seed = cell["seed"]
+    xa, ya, xb, yb, rel = data or parity_data(cell["d"], cell["k"], cell["n"], seed, cell.get("flip", 0.0))
+    d = xa.shape[1]
+    block, rounds, score = cell.get("block", 50), cell.get("rounds", 2000), cell.get("score")
+    colsample, blend = cell.get("colsample", 1.0), cell.get("blend", 0.5)
+    params = dict(
+        objective="binary:logistic", max_depth=cell.get("depth", 6), eta=cell.get("lr", 0.1), tree_method="hist",
+        colsample_bynode=colsample, base_score=0.5, nthread=1,
+    )
+    rng = np.random.default_rng([seed, 11])
+    weights, booster = np.full(d, 1.0 / d), None
+    dtest, test_margin, test, share = xgb.DMatrix(xb), np.zeros(len(xb)), [], []
+    for start in range(0, rounds, block):
+        new = min(block, rounds - start)
+        if score == "heldout":
+            order = rng.permutation(len(xa))
+            val, fit = order[: len(xa) // 5], order[len(xa) // 5:]
+        else:
+            fit = np.arange(len(xa))
+        dfit = xgb.DMatrix(xa[fit], label=ya[fit])
+        dfit.set_info(feature_weights=weights)
+        booster = xgb.train(dict(params, seed=seed * 1000 + start // block), dfit, num_boost_round=new, xgb_model=booster)
+        for t in range(start, start + new):
+            test_margin += booster.predict(dtest, output_margin=True, iteration_range=(t, t + 1))
+            test.append(float(((test_margin > 0) == yb).mean()))
+        if score:
+            credit, trees = np.zeros(d), []
+            for dump in booster[start:start + new].get_dump(dump_format="json", with_stats=True):
+                leaves, gains = {}, []
+                _tree_walk(json.loads(dump), [], leaves, gains)
+                trees.append((leaves, gains))
+            if score == "train":
+                for leaves, gains in trees:
+                    for feature, gain in gains:
+                        credit[feature] += gain
+            else:
+                dval, yv = xgb.DMatrix(xa[val]), ya[val]
+                margin = booster.predict(dval, output_margin=True, iteration_range=(0, start)) if start else np.zeros(len(val))
+                leaf_of = booster[start:start + new].predict(dval, pred_leaf=True).astype(int).reshape(len(val), -1)
+                sign = 2.0 * yv - 1
+                for j, (leaves, _) in enumerate(trees):
+                    part = booster.predict(dval, output_margin=True, iteration_range=(start + j, start + j + 1))
+                    gain = np.logaddexp(0, -sign * margin) - np.logaddexp(0, -sign * (margin + part))
+                    margin = margin + part
+                    per_leaf = np.bincount(leaf_of[:, j], weights=gain)
+                    for leaf, features in leaves.items():
+                        if leaf < len(per_leaf) and per_leaf[leaf] > 0:
+                            credit[features] += per_leaf[leaf]
+            target = credit / credit.sum() if credit.sum() > 0 else np.full(d, 1.0 / d)
+            weights = (1 - blend) * weights + blend * target
+            weights = np.maximum(weights, 1e-4 / d)
+            weights /= weights.sum()
+        if rel is not None:
+            share.append(round(float(weights[rel].sum()), 4))
+    jump = first_above(test, 0.9)
+    return dict(final=test[-1], best=max(test), jump=jump, test=_binned(test), share=share)
+
+
+def run_real(cell):
+    """One model on one train/test split of a real dataset (E5)."""
+    from .data import openml_data
+
+    xa, ya, xb, yb = openml_data(cell["dataset"], cell["seed"])
+    seed, model = cell["seed"], cell["model"]
+    accuracy = lambda pred: float((pred == yb).mean())
+    if model == "sklearn":
+        fitted = HistGradientBoostingClassifier(max_iter=cell["rounds"], early_stopping=False, random_state=seed).fit(xa, ya)
+        test = [accuracy(p) for p in fitted.staged_predict(xb)]
+        train = [float((p == ya).mean()) for p in fitted.staged_predict(xa)]
+        fit = first_above(train, 0.989)
+        return dict(
+            final=test[-1], final_train=train[-1], fit_round=fit, at_fit=test[fit - 1] if fit else None,
+            late_gain=(test[-1] - test[fit - 1]) if fit else None, best=max(test), best_round=int(np.argmax(test)) + 1,
+            test=[round(a, 4) for a in test[4::5]], train=[round(a, 4) for a in train[4::5]],
+        )
+    if model == "sklearn-early":
+        fitted = HistGradientBoostingClassifier(
+            max_iter=cell["rounds"], early_stopping=True, n_iter_no_change=10, validation_fraction=0.1, scoring="loss", random_state=seed
+        ).fit(xa, ya)
+        return dict(final=accuracy(fitted.predict(xb)), stopped=int(fitted.n_iter_))
+    if model == "forest":
+        return dict(final=accuracy(RandomForestClassifier(500, n_jobs=1, random_state=seed).fit(xa, ya).predict(xb)))
+    if model == "reweighted-forest":
+        return run_reweight(cell, (xa, ya, xb, yb, None))
+    return run_rwboost(cell, (xa, ya, xb, yb, None))

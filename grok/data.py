@@ -31,3 +31,18 @@ def fresh_sample(d, k, n, seed, draw=1):
     rel = np.random.default_rng([d, k, n, seed]).choice(d, k, replace=False)
     x = np.random.default_rng([d, k, n, seed, 1000 + draw]).integers(0, 2, (n, d)).astype(np.float32)
     return x, (x[:, rel].sum(1) % 2).astype(int)
+
+
+DATASETS = ("monks-problems-1", "monks-problems-2", "monks-problems-3", "parity5_plus_5", "electricity", "MagicTelescope")
+
+
+def openml_data(name, seed, data_home="data"):
+    """A stratified 70/30 train/test split of an OpenML dataset, chosen by the seed. Downloads once into data_home."""
+    from sklearn.datasets import fetch_openml
+    from sklearn.model_selection import train_test_split
+
+    bunch = fetch_openml(name, version=1, as_frame=False, parser="liac-arff", data_home=data_home)
+    x = np.asarray(bunch.data, dtype=np.float32)
+    y = np.unique(bunch.target, return_inverse=True)[1]
+    xa, xb, ya, yb = train_test_split(x, y, test_size=0.3, stratify=y, random_state=seed)
+    return xa, ya, xb, yb

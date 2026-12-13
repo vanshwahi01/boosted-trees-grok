@@ -44,7 +44,7 @@ def library_versions():
 
 def cost(cell):
     """Rough size of a run, used to start the slowest runs first."""
-    return cell["n"] * cell["d"] * cell.get("rounds", cell.get("steps", 4000))
+    return max(cell["n"], 1) * max(cell["d"], 1) * cell.get("rounds", cell.get("steps", 4000))
 
 
 def main():
@@ -85,7 +85,7 @@ def main():
         for i, (name, row) in enumerate(pool.imap_unordered(run_cell, jobs), 1):
             files[name].write(json.dumps(row) + "\n")
             files[name].flush()
-            print(f"{i}/{len(jobs)} {name} {row['arm']} k={row['k']} d={row['d']} n={row['n']} s={row['seed']} "
+            print(f"{i}/{len(jobs)} {name} {row['arm']} {row.get('dataset', '')} k={row['k']} d={row['d']} n={row['n']} s={row['seed']} "
                   f"final={row['final']:.3f} jump={row.get('jump')} {time.time() - t0:.0f}s", flush=True)
     for f in files.values():
         f.close()
