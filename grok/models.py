@@ -14,9 +14,9 @@ from .measures import correlation, first_above, hidden_dependence, parity_sign, 
 EVERY = 5  # rounds per stored point on the curves
 
 
-def run_boost(cell):
+def run_boost(cell, data=None):
     """scikit-learn histogram gradient boosting, with train/test accuracy and tree statistics per round."""
-    xa, ya, xb, yb, rel = parity_data(cell["d"], cell["k"], cell["n"], cell["seed"], cell.get("flip", 0.0), cell.get("shuffle", False))
+    xa, ya, xb, yb, rel = data or parity_data(cell["d"], cell["k"], cell["n"], cell["seed"], cell.get("flip", 0.0), cell.get("shuffle", False))
     model = HistGradientBoostingClassifier(
         max_iter=cell["rounds"], early_stopping=False, random_state=cell["seed"], **cell.get("params", {})
     ).fit(xa, ya)
@@ -423,3 +423,28 @@ def run_real(cell):
     if model == "reweighted-forest":
         return run_reweight(cell, (xa, ya, xb, yb, None))
     return run_rwboost(cell, (xa, ya, xb, yb, None))
+
+
+def run_real_xor(cell):
+    """Boosting on a hidden XOR over median-cut real inputs (correlated bits), or over uniform bits as a control.
+
+    low_order  the largest |correlation| between the label and the XOR of any proper subset of the hidden inputs;
+               zero for uniform bits, positive when correlated inputs leak partial signal
+    """
+    from itertools import combinations
+
+    from .data import real_parity_data
+
+    if cell["dataset"] == "uniform":
+        data = parity_data(cell["d"], cell["k"], cell["n"], cell["seed"])
+    else:
+        data = real_parity_data(cell["dataset"], cell["k"], cell["n"], cell["seed"])
+    xa, ya, _, _, rel = data
+    sign = 2.0 * ya - 1
+    low = max(
+        abs(float(np.mean(sign * (2.0 * (xa[:, list(sub)].sum(1) % 2) - 1))))
+        for size in range(1, len(rel)) for sub in combinations(rel.tolist(), size)
+    )
+    out = run_boost(cell, data)
+    out.update(low_order=round(low, 4), balance=round(float(ya.mean()), 4))
+    return out

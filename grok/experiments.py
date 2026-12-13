@@ -66,6 +66,11 @@ E5 rules, fixed on 2026-12-15 before the full run. Ten stratified 70/30 splits p
              at least 2 points below training all 3000 rounds (paired t-test, p < 0.01).
   harm       Reweighted boosting does no harm on a standard dataset (electricity, MagicTelescope) if its mean test
              accuracy is within 1 point of plain XGBoost's.
+
+E5b rules, fixed on 2026-12-15 before the full run. A hidden XOR of k median-cut inputs from higgs (28 inputs) or
+MagicTelescope (10 inputs), n=3000, 3000 rounds, 20 runs each, against uniform random bits with the same number of
+inputs. Correlated inputs keep the delay if at k=4 the runs meeting the grokking rule on real inputs number at
+least half of those on matched uniform bits.
 """
 import json
 import os
@@ -74,7 +79,7 @@ from pathlib import Path
 from .data import DATASETS
 
 from .models import (
-    run_boost, run_early, run_lib, run_mixed, run_mlp, run_other, run_progress, run_restart, run_real, run_reweight, run_rwboost, run_tune, run_until,
+    run_boost, run_early, run_lib, run_mixed, run_mlp, run_other, run_progress, run_restart, run_real, run_real_xor, run_reweight, run_rwboost, run_tune, run_until,
 )
 
 RUNS = Path(os.environ.get("GROK_RUNS", "runs"))  # where experiments that build on earlier results read them
@@ -401,4 +406,15 @@ def e5():
     return [
         dict(arm=model, dataset=name, model=model, seed=s, d=0, k=0, n=0, **extra)
         for name in DATASETS for model, extra in models.items() for s in range(10)
+    ]
+
+
+
+@experiment("e5", run_real_xor)
+def e5b():
+    """E5b. Hidden XOR on median-cut real inputs (higgs, MagicTelescope) against uniform bits with as many inputs."""
+    sources = [("higgs", 28), ("MagicTelescope", 10)]
+    return [
+        dict(arm=arm, dataset=name if arm == "real" else "uniform", source=name, d=d, k=k, n=3000, seed=s, rounds=3000)
+        for name, d in sources for arm in ("real", "uniform") for k in (3, 4) for s in range(20)
     ]

@@ -46,3 +46,34 @@ def openml_data(name, seed, data_home="data"):
     y = np.unique(bunch.target, return_inverse=True)[1]
     xa, xb, ya, yb = train_test_split(x, y, test_size=0.3, stratify=y, random_state=seed)
     return xa, ya, xb, yb
+
+
+def _median_bits(name, data_home="data"):
+    """Every feature of an OpenML dataset cut at its median into a 0/1 input; cached in data_home."""
+    from pathlib import Path
+
+    from sklearn.datasets import fetch_openml
+
+    path = Path(data_home) / f"{name}_bits.npy"
+    if path.exists():
+        return np.load(path)
+    x = np.asarray(fetch_openml(name, version=1, as_frame=False, parser="liac-arff", data_home=data_home).data, dtype=float)
+    x = x[~np.isnan(x).any(1)]
+    bits = (x > np.median(x, 0)).astype(np.float32)
+    bits = bits[:, (bits.min(0) < bits.max(0))]
+    tmp = path.with_suffix(f".{np.random.default_rng().integers(1 << 30)}.npy")
+    np.save(tmp, bits)
+    tmp.replace(path)
+    return bits
+
+
+def real_parity_data(name, k, n, seed):
+    """Hidden XOR on real, correlated inputs: median-cut features of an OpenML dataset, rows sampled by the seed."""
+    import zlib
+
+    bits = _median_bits(name)
+    rng = np.random.default_rng([zlib.crc32(name.encode()), k, n, seed])
+    rel = rng.choice(bits.shape[1], k, replace=False)
+    x = bits[rng.choice(len(bits), n + N_TEST, replace=False)]
+    y = (x[:, rel].sum(1) % 2).astype(int)
+    return x[:n], y[:n], x[n:], y[n:], rel
