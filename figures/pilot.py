@@ -1,6 +1,7 @@
-"""Summarize the boosting runs and draw the proposal figure.
+"""Summarize the pilot runs and draw the proposal's feasibility figure.
 
-    python plot_boost.py --runs runs/boost --out ../project/feasibility.pdf
+    python figures/pilot.py                       Mac rerun in runs/
+    python figures/pilot.py --runs runs/colab_pilot   original Colab runs
 """
 import argparse
 import json
@@ -189,10 +190,11 @@ def figure(root, out):
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
-    ap.add_argument("--runs", default="runs/boost")
-    ap.add_argument("--out", default="../project/feasibility.pdf")
+    ap.add_argument("--runs", default="runs")
+    ap.add_argument("--out", default="runs/figures/pilot.pdf")
     args = ap.parse_args()
     summarize(args.runs)
     score_reweight(args.runs)
     if load(args.runs, "timing"):
+        Path(args.out).parent.mkdir(parents=True, exist_ok=True)
         figure(args.runs, args.out)
