@@ -321,6 +321,15 @@ def e3_big():
 
 
 @experiment("e3", run_mlp)
+def e3_big_net():
+    """E3c follow-up. Networks on the large problems with 300000 steps, 15 times the first budget, 5 runs each."""
+    return [
+        dict(arm="network-300k", d=d, k=3, n=n, seed=s, optim="sgd", steps=300000, eval_every=2000)
+        for d in (255, 511) for n in (10000, 30000) for s in range(5)
+    ]
+
+
+@experiment("e3", run_mlp)
 def e3_net():
     """E3d. Networks at k=4 with 1000 or 3000 examples, three weight decays and two optimizers, 5 runs each."""
     return [

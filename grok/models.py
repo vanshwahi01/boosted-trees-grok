@@ -128,19 +128,19 @@ def run_mlp(cell):
     else:
         opt = torch.optim.AdamW(net.parameters(), lr=1e-3, weight_decay=wd)
         loss_fn = lambda out, y: nn.functional.soft_margin_loss(out, y)
-    test, train = [], []
+    test, train, every = [], [], cell.get("eval_every", 200)
     for step in range(1, cell["steps"] + 1):
         idx = torch.randint(0, len(xa), (32,))
         loss = loss_fn(net(xa[idx]).squeeze(1), ya[idx])
         opt.zero_grad()
         loss.backward()
         opt.step()
-        if step % 200 == 0:
+        if step % every == 0:
             with torch.no_grad():
                 test.append(round(float((net(xb).squeeze(1).sign() == yb).float().mean()), 3))
                 train.append(round(float((net(xa).squeeze(1).sign() == ya).float().mean()), 3))
     jump = first_above(test, 0.9)
-    return dict(final=test[-1], final_train=train[-1], jump=jump and jump * 200, test=test, train=train)
+    return dict(final=test[-1], final_train=train[-1], jump=jump and jump * every, test=test, train=train)
 
 
 def _binned(values, how="last"):
