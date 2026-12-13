@@ -6,8 +6,8 @@ import numpy as np
 from sklearn.ensemble import AdaBoostClassifier, HistGradientBoostingClassifier, RandomForestClassifier
 from sklearn.tree import DecisionTreeClassifier
 
-from .data import parity_data
-from .measures import first_above, tree_stats
+from .data import fresh_sample, parity_data
+from .measures import correlation, first_above, hidden_dependence, parity_sign, tree_gain, tree_stats
 
 EVERY = 5  # rounds per stored point on the curves
 
@@ -133,3 +133,113 @@ def run_mlp(cell):
                 train.append(round(float((net(xa).squeeze(1).sign() == ya).float().mean()), 3))
     jump = first_above(test, 0.9)
     return dict(final=test[-1], final_train=train[-1], jump=jump and jump * 200, test=test, train=train)
+
+
+def _binned(values, how="last"):
+    """One value per EVERY rounds: the last value in each bin, or the bin mean."""
+    values = np.asarray(values, dtype=float)
+    bins = range(0, len(values), EVERY)
+    if how == "last":
+        return [round(float(values[min(i + EVERY, len(values)) - 1]), 4) for i in bins]
+    return [round(float(values[i:i + EVERY].mean()), 4) for i in bins]
+
+
+def run_progress(cell):
+    """Boosting with progress measures every round, and tree-removal tests 100 rounds after the jump.
+
+    Progress measures, all on the clean test set:
+      align       correlation between the model's raw score and the hidden parity (+1/-1)
+      dependence  share of the score's variance explained by the hidden bits alone
+      tree_align  correlation between each new tree's contribution and the hidden parity
+      gain_share  share of split gain from splits on hidden bits
+    """
+    xa, ya, xb, yb, rel = parity_data(cell["d"], cell["k"], cell["n"], cell["seed"], cell.get("flip", 0.0), cell.get("shuffle", False))
+    model = HistGradientBoostingClassifier(max_iter=cell["rounds"], early_stopping=False, random_state=cell["seed"]).fit(xa, ya)
+    test_scores = np.array(list(model.staged_decision_function(xb)), dtype=np.float32)
+    train_scores = np.array(list(model.staged_decision_function(xa)), dtype=np.float32)
+    test = ((test_scores > 0) == yb).mean(1)
+    train = ((train_scores > 0) == ya).mean(1)
+    chi = parity_sign(xb, rel)
+    base = np.full((1, len(xb)), float(np.ravel(model._baseline_prediction)[0]), dtype=np.float32)
+    contrib = np.diff(test_scores, axis=0, prepend=base)  # each tree's contribution to the test scores
+    stats = np.array([tree_stats(t[0].nodes, rel) for t in model._predictors], dtype=float)
+    gains = np.array([tree_gain(t[0].nodes, rel) for t in model._predictors])
+    stored = range(EVERY - 1, len(test), EVERY)
+    jump, fit = first_above(test, 0.9), first_above(train, 0.989)
+    out = dict(
+        final=float(test[-1]), final_train=float(train[-1]), jump=jump, fit_round=fit,
+        test=_binned(test), train=_binned(train),
+        share=[round(float(stats[i:i + EVERY, 1].sum() / max(stats[i:i + EVERY, 0].sum(), 1)), 4) for i in range(0, len(stats), EVERY)],
+        gain_share=[round(float(gains[i:i + EVERY, 1].sum() / max(gains[i:i + EVERY, 0].sum(), 1e-12)), 4) for i in range(0, len(gains), EVERY)],
+        complete=[int(stats[i:i + EVERY, 2].sum()) for i in range(0, len(stats), EVERY)],
+        align=[round(correlation(test_scores[i], chi), 4) for i in stored],
+        dependence=[round(hidden_dependence(test_scores[i], xb, rel), 4) for i in stored],
+        tree_align=_binned([correlation(c, chi) for c in contrib], how="mean"),
+    )
+    if jump:
+        # Where does the model's parity signal at the jump come from? The parity coefficient mean(score * parity)
+        # adds up over trees, so each tree's share is exact. Accuracy after removing trees is recorded alongside.
+        scores_at_jump, parts = test_scores[jump - 1], contrib[:jump]
+        coef = (parts * chi).mean(1)
+        total = float(coef.sum())
+        accuracy = lambda scores: float(((scores > 0) == yb).mean())
+        single = (((scores_at_jump[None, :] - parts) > 0) == yb).mean(1)
+        blocks = dict(early=(0, min(fit or 0, jump)), plateau=(fit or 0, jump - 50), before_jump=(max(jump - 50, fit or 0, 0), jump))
+        out.update(
+            coef_at_jump=round(total, 5), top_tree_round=int(coef.argmax()) + 1,
+            top1_share=round(float(coef.max()) / total, 4) if total > 0 else None,
+            top5_share=round(float(np.sort(coef)[-5:].sum()) / total, 4) if total > 0 else None,
+            acc_at_jump=accuracy(scores_at_jump), acc_at_fit=float(test[fit - 1]) if fit and fit <= jump else None,
+            remove_single_min=float(single.min()),
+            **{f"{name}_share": (round(float(coef[a:b].sum()) / total, 4) if b > a and total > 0 else None) for name, (a, b) in blocks.items()},
+            **{f"remove_{name}": (accuracy(scores_at_jump - parts[a:b].sum(0)) if b > a else None) for name, (a, b) in blocks.items()},
+            **{f"len_{name}": max(b - a, 0) for name, (a, b) in blocks.items()},
+        )
+    return out
+
+
+def run_restart(cell):
+    """Train `stop` rounds on the original data, then keep boosting on a fresh sample with the same hidden bits.
+
+    arm  fresh          a new model on the fresh sample (stop = 0)
+         warm           continue from the model trained on the original data
+         shuffled_warm  continue from a model trained on the original inputs with shuffled labels
+    Test accuracy is measured on the original clean test set; jump_after counts rounds after the restart.
+    """
+    xa, ya, xb, yb, _ = parity_data(cell["d"], cell["k"], cell["n"], cell["seed"], shuffle=cell["arm"] == "shuffled_warm")
+    x2, y2 = fresh_sample(cell["d"], cell["k"], cell["n"], cell["seed"])
+    stop = cell["stop"]
+    model = HistGradientBoostingClassifier(max_iter=max(stop, 1), early_stopping=False, warm_start=True, random_state=cell["seed"])
+    if stop:
+        model.fit(xa, ya)
+    model.set_params(max_iter=stop + cell["rounds"])
+    model.fit(x2, y2)
+    test = [float((p == yb).mean()) for p in model.staged_predict(xb)]
+    train = [float((p == y2).mean()) for p in model.staged_predict(x2)]
+    after = test[stop:]
+    return dict(
+        final=after[-1], at_restart=test[stop - 1] if stop else None,
+        jump=first_above(after, 0.9), fit_after=first_above(train[stop:], 0.989), test=_binned(after),
+    )
+
+
+def run_until(cell):
+    """Boosting in chunks of 100 rounds until 200 rounds after test accuracy first passes 90%, or until the cap.
+
+    Gives the same model as one long fit; stopping early only saves time on settings that solve quickly.
+    """
+    xa, ya, xb, yb, _ = parity_data(cell["d"], cell["k"], cell["n"], cell["seed"], cell.get("flip", 0.0))
+    cap, rounds, passed = cell.get("cap", 10000), 0, None
+    model = HistGradientBoostingClassifier(max_iter=100, early_stopping=False, warm_start=True, random_state=cell["seed"], **cell.get("params", {}))
+    while rounds < cap and (passed is None or rounds < passed + 200):
+        rounds = min(rounds + 100, cap)
+        model.set_params(max_iter=rounds)
+        model.fit(xa, ya)
+        if passed is None and (model.predict(xb) == yb).mean() > 0.9:
+            passed = rounds
+    test = [float((p == yb).mean()) for p in model.staged_predict(xb)]
+    train = [float((p == ya).mean()) for p in model.staged_predict(xa)]
+    return dict(
+        final=test[-1], final_train=train[-1], jump=first_above(test, 0.9), fit_round=first_above(train, 0.989),
+        rounds_run=rounds, test=[round(a, 3) for a in test[24::25]], train=[round(a, 3) for a in train[24::25]],
+    )

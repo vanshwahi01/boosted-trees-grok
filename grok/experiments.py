@@ -16,8 +16,30 @@ Reweighted-forest rules, fixed before its full run:
   main        it also solves at least 3 more runs than boosting with 4000 rounds at k=5, d=31, n=10000 or at
               k=4, d=63, n=10000, or scores at least 10 points higher than boosting at 2% or 10% label flips
   otherwise   related work only
+
+E1 rules, fixed on 2026-12-14 before the full run. Main setting, runs that solve within 3000 rounds:
+  progress   The plateau midpoint is halfway between the round training accuracy reaches 99% and the jump
+             (runs with fewer than 20 plateau rounds are left out). A run shows hidden progress if its parity
+             alignment there is above the 99th percentile of the shuffled-label runs at the same round.
+             Visible build-up if at least 80% of runs show it, no visible build-up if at most 20% do, mixed otherwise.
+  restart    Per seed, r = rounds to the jump after restarting on fresh data, warm / fresh (runs that never jump
+             count as 3000). Build-up if all three hold: at the 50% stop the bootstrap 95% interval of the median
+             log r lies below log 0.9; warm also needs fewer rounds than shuffled_warm at that stop (one-sided
+             Wilcoxon, p < 0.01); and log r falls as the stop moves later (Spearman over all warm runs, negative,
+             p < 0.01). Luck if at both the 50% and 75% stops that interval lies above log 0.9. Inconclusive otherwise.
+  removal    At the jump round, split the model's parity coefficient (mean of raw score x parity sign on test
+             data, which adds up over trees) into each tree's share. One lucky tree if the median share of the
+             largest single tree is at least 0.5. Stored progress if the median share of the plateau trees (from
+             the round training accuracy reaches 99% to 50 rounds before the jump) is at least 0.5 and the median
+             share of the largest single tree is at most 0.1. Mixed otherwise. Runs without plateau trees are left out.
 """
-from .models import run_boost, run_lib, run_mlp, run_other, run_reweight
+import json
+import os
+from pathlib import Path
+
+from .models import run_boost, run_lib, run_mlp, run_other, run_progress, run_restart, run_reweight
+
+RUNS = Path(os.environ.get("GROK_RUNS", "runs"))  # where experiments that build on earlier results read them
 
 EXPERIMENTS = {}  # name -> (runner, function returning the cells)
 GROUPS = {}  # group -> experiment names
@@ -132,3 +154,32 @@ def boost_flip():
 def mlp_flip():
     """Networks with SGD on 2% and 10% flipped labels."""
     return [dict(arm=f"mlp-sgd-flip={f}", d=31, k=4, n=3000, seed=s, optim="sgd", steps=20000, flip=f) for f in (0.02, 0.1) for s in range(5)]
+
+
+def _load(name):
+    path = RUNS / f"{name}.jsonl"
+    return [json.loads(line) for line in open(path)] if path.exists() else []
+
+
+# ---------------------------------------------------------------- E1: hidden build-up or one lucky tree?
+
+@experiment("e1", run_progress)
+def progress():
+    """E1a/E1c. 200 runs at the main setting with progress measures and tree removal, plus 50 shuffled-label runs."""
+    base = dict(d=31, k=4, n=3000, rounds=3000)
+    out = [dict(base, arm="progress", seed=s) for s in range(200)]
+    out += [dict(base, arm="progress-shuffled", seed=s, shuffle=True) for s in range(50)]
+    return out
+
+
+@experiment("e1", run_restart)
+def restart():
+    """E1b. Stop each solved progress run at 25/50/75/90% of its jump, then keep boosting on fresh data (needs progress)."""
+    jumps = {r["seed"]: r["jump"] for r in _load("progress") if r["arm"] == "progress" and r["jump"]}
+    base = dict(d=31, k=4, n=3000, rounds=3000)
+    out = [dict(base, arm="fresh", seed=s, stop=0, frac=0.0) for s in sorted(jumps)]
+    for frac in (0.25, 0.5, 0.75, 0.9):
+        for s in sorted(jumps):
+            stop = max(1, round(frac * jumps[s]))
+            out += [dict(base, arm=arm, seed=s, stop=stop, frac=frac) for arm in ("warm", "shuffled_warm")]
+    return out
