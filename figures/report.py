@@ -106,6 +106,46 @@ def fig_e1(out):
     finish(fig, (a, b, c, d), out)
 
 
+def fig_overview(out):
+    """One typical run: fit, plateau, jump, and the hidden progress underneath the plateau."""
+    rows = load("progress")
+    main = [r for r in rows if r["arm"] == "progress"]
+    shuffled = [r for r in rows if r["arm"] == "progress-shuffled"]
+    solved = [r for r in main if r["jump"]]
+    groks = [r for r in solved if r["fit_round"] and r["jump"] - r["fit_round"] >= 50]
+    jump, fit = np.median([r["jump"] for r in solved]), np.median([r["fit_round"] for r in groks])
+    run = min(groks, key=lambda r: abs(r["jump"] - jump) + abs(r["fit_round"] - fit))
+    stops = [r["stopped"] for r in load("e3_stop") if r["arm"] == "sklearn-patience=10" and r["stopped"]]
+    null = np.percentile([s["align"][i] for s in shuffled for i in range(20, 600)], 99)
+
+    rounds = EVERY * np.arange(1, len(run["test"]) + 1)
+    end = run["jump"] + 250
+    keep = rounds <= end
+    fig, (a, b) = plt.subplots(1, 2, figsize=(5.5, 1.25), constrained_layout=True)
+    for axis in (a, b):
+        axis.axvspan(run["fit_round"], run["jump"], color=GRID, alpha=0.6, lw=0)
+        axis.set(xlim=(0, end), xlabel="round")
+    a.plot(rounds[keep], 100 * np.array(run["train"])[keep], color=ORANGE, lw=0.9, ls="--", label="train")
+    a.plot(rounds[keep], 100 * np.array(run["test"])[keep], color=BLUE, label="test")
+    if stops:
+        a.axvline(np.median(stops), color=MUTED, lw=0.7, ls=":")
+        a.text(np.median(stops) + 8, 62, "early stopping", color=MUTED, fontsize=5.5, va="bottom")
+    a.text((run["fit_round"] + run["jump"]) / 2, 75, "plateau", color=MUTED, fontsize=6, ha="center")
+    a.set(ylim=(40, 102), ylabel="accuracy (%)", title="(a) Accuracy")
+    a.legend(loc="lower right", handlelength=1.4, labelspacing=0.1)
+
+    align = np.array(run["align"])
+    show = keep & (align > 0)
+    b.plot(rounds[show], align[show], color=AQUA)
+    b.axhline(null, color=MUTED, lw=0.7, ls=":")
+    b.text(end - 10, null * 1.15, "shuffled labels, 99th pct.", color=MUTED, fontsize=5.5, ha="right", va="bottom")
+    b.set(yscale="log", ylim=(0.005, 1), ylabel="alignment", title="(b) Alignment with the hidden XOR")
+    b.set_yticks([0.01, 0.1, 1], ["0.01", "0.1", "1"])
+    b.minorticks_off()
+    finish(fig, (a, b), out)
+    print(f"overview run: seed {run['seed']}, fit {run['fit_round']}, jump {run['jump']}, early stop median {np.median(stops)}")
+
+
 def jump_stats(rows, cap):
     """Median jump with IQR, counting unsolved runs as later than the cap; median None when censored."""
     values = np.array([r["jump"] if r["jump"] else 10 * cap for r in rows], dtype=float)
@@ -212,7 +252,7 @@ def fig_e34(out):
     finish(fig, (a, b, d), out)
 
 
-FIGURES = dict(e1=fig_e1, e2=fig_e2, e34=fig_e34)
+FIGURES = dict(overview=fig_overview, e1=fig_e1, e2=fig_e2, e34=fig_e34)
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
