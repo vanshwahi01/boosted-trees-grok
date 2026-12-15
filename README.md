@@ -1,8 +1,9 @@
 # Grokking in Gradient-Boosted Trees
 
-Code for a course project (CS480/680, University of Waterloo, Fall 2026) by Vansh Wahi.
+CS480/680, University of Waterloo, Fall 2026
+By Vansh Wahi
 
-*Grokking* is a training behaviour first seen in neural networks: a model fits its training data early, stays near chance on new data for a long stretch of training, and then suddenly learns the underlying rule. This project studies the same behaviour in gradient-boosted decision trees.
+*Grokking* is a training behaviour first seen in neural networks: a model fits its training data early and remains constant for a while then suddenly learns the underlying rule. This project studies the same behaviour in gradient-boosted decision trees.
 
 The task is a **hidden XOR** (sparse parity). Each example has `d` random bits, and the label is 1 when an odd number of `k` hidden bits are 1. No single input, and no smaller group of the hidden bits, carries any signal about the label. Greedy tree splits rely on exactly that kind of signal.
 
